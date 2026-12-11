@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#120a26">
+<title>Soul Walk door scanner</title>
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: #120a26; color: #fff; font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+  .wrap { max-width: 480px; margin: 0 auto; padding: 14px 14px 40px; }
+  h1 { font-size: 18px; margin: 4px 0 12px; letter-spacing: 3px; color: #f5c16c; }
+  label { display: block; font-size: 13px; color: #b9aed6; margin: 12px 0 4px; }
+  input, select, button { font-size: 18px; padding: 12px; border-radius: 10px; border: 1px solid #4a3a78; background: #1b1035; color: #fff; width: 100%; min-height: 48px; }
+  button { background: #6d4fd6; border: 0; font-weight: 600; margin-top: 12px; }
+  .bar { display: flex; gap: 8px; align-items: center; }
+  .bar select { flex: 1; }
+  #sync { font-size: 12px; white-space: nowrap; color: #8fe3a8; min-width: 64px; text-align: right; }
+  #sync.wait { color: #f5c16c; }
+  #sync.off { color: #ff8a8a; }
+  #reader { width: 100%; border-radius: 12px; overflow: hidden; background: #000; min-height: 200px; margin: 10px 0; }
+  #reader video { display: block; }
+  #result { border-radius: 12px; padding: 16px; text-align: center; min-height: 128px; background: #1b1035; transition: background .08s; }
+  #result.ok { background: #15803d; }
+  #result.used { background: #b45309; }
+  #result.bad { background: #b91c1c; }
+  #big { font-size: 32px; font-weight: 800; }
+  #line1 { font-size: 20px; margin-top: 6px; }
+  #line2 { font-size: 15px; margin-top: 6px; opacity: .92; }
+  #count, #camMsg, #pinMsg { font-size: 14px; color: #b9aed6; margin-top: 10px; text-align: center; }
+  .row { display: flex; gap: 8px; }
+  .row input { flex: 1; }
+  .row button { width: auto; margin-top: 0; padding: 12px 18px; }
+  #matches button { background: #1b1035; border: 1px solid #4a3a78; text-align: left; font-weight: 400; font-size: 16px; }
+  #matches button.done { opacity: .55; }
+  label.btn { display: block; text-align: center; font-size: 20px; font-weight: 700; padding: 18px 12px; border-radius: 10px; background: #6d4fd6; color: #fff; margin: 12px 0; }
+  #photo, #fileReader { position: absolute; left: -9999px; width: 300px; height: 300px; opacity: 0; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div id="gate">
+    <h1>SOUL WALK DOOR</h1>
+    <label for="pin">Door PIN</label>
+    <input id="pin" type="tel" inputmode="numeric" autocomplete="off">
+    <button id="startBtn" onclick="enter()">Start scanning</button>
+    <div id="pinMsg"></div>
+  </div>
+
+  <div id="app" hidden>
+    <div class="bar">
+      <select id="show" aria-label="Admitting for" onchange="sessionChanged()"></select>
+      <span id="sync">connecting</span>
+    </div>
+    <div id="reader"></div>
+    <div id="camMsg"></div>
+    <div id="photoWrap" hidden>
+      <label class="btn" for="photo">Scan QR (take photo)</label>
+      <input id="photo" type="file" accept="image/*" capture="environment" onchange="photoPicked(this)">
+      <div id="fileReader"></div>
+    </div>
+    <div id="result"><div id="big">Ready</div><div id="line1">Point the camera at a QR ticket</div><div id="line2"></div></div>
+    <div id="count"></div>
+    <label for="manual">No QR? Type a name, email, phone or ticket ID</label>
+    <div class="row">
+      <input id="manual" placeholder="Name or SW-XXXXXXXX" autocomplete="off" onkeydown="if(event.key==='Enter')manual()">
+      <button onclick="manual()">Find</button>
+    </div>
+    <div id="matches"></div>
+  </div>
+</div>
+
+<script>
+  // The Soul Walk sheet's web app. All ticket data stays in the Google Sheet.
+  var API = 'https://script.google.com/macros/s/AKfycbwU_cTAHakJmvBpMtBU4bpD9WrurcjSDzs0Djkd7KRU7Js2tRz-34VBZpwptIaCNGs/exec';
+  var REFRESH_MS = 20000;
+
+  var pin = '', tickets = {}, queue = [], sending = false, online = true;
+  var last = '', lastT = 0, audio = null, resetTimer = null, cam = null;
+  function $(id) { return document.getElementById(id); }
+
+  function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
+
+  function api(body) {
+    body.pin = pin;
+    return fetch(API, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body), redirect: 'follow' })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
+  }
+
+  /* ---------- start ---------- */
+
+  function enter() {
+    var p = $('pin').value.trim();
+    if (!p) return;
+    try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch (e) {}
+    pin = p;
+    $('pinMsg').textContent = 'Loading the guest list...';
+    $('startBtn').disabled = true;
+    api({ action: 'list' }).then(function (r) {
+      $('startBtn').disabled = false;
+      if (r.status === 'pin') { $('pinMsg').textContent = 'Wrong PIN'; return; }
+      if (r.status === 'locked') { $('pinMsg').textContent = 'Too many wrong PINs. Wait ten minutes and try again.'; return; }
+      if (r.status !== 'ok') { $('pinMsg').textContent = 'Error: ' + (r.message || r.status); return; }
+      try { queue = JSON.parse(store('swq') || '[]'); } catch (e) { queue = []; }
+      fillSessions(r.sessions);
+      merge(r.tickets);
+      $('gate').hidden = true;
+      $('app').hidden = false;
+      setSync();
+      updateCount();
+      startCam();
+      flush();
+      setInterval(refresh, REFRESH_MS);
+      if (navigator.wakeLock) navigator.wakeLock.request('screen').catch(function () {});
+    }).catch(function (e) {
+      $('startBtn').disabled = false;
+      $('pinMsg').textContent = 'Cannot reach the server. Check the internet connection. (' + e.message + ')';
+    });
+  }
+
+  function fillSessions(list) {
+    var sel = $('show');
+    sel.textContent = '';
+    [''].concat(list).forEach(function (s) {
+      var o = document.createElement('option');
+      o.value = s; o.textContent = s ? 'Admitting: ' + s : 'Admitting: any session';
+      sel.appendChild(o);
+    });
+    var saved = store('swshow');
+    if (saved && list.indexOf(saved) >= 0) sel.value = saved;
+  }
+  function sessionChanged() { store('swshow', $('show').value); updateCount(); }
+
+  /* ---------- guest list kept on the phone ---------- */
+
+  function merge(rows) {
+    var pending = {};
+    queue.forEach(function (q) { if (q.opt) pending[q.code] = true; });
+    var next = {};
+    rows.forEach(function (t) {
+      var old = tickets[t[0]];
+      var at = t[4];
+      if (!at && old && old.at && pending[t[0]]) at = old.at;   // our own check-in, still on its way to the sheet
+      next[t[0]] = { name: t[1], show: t[2], num: t[3], at: at };
+    });
+    tickets = next;
+  }
+
+  function refresh() {
+    if (document.hidden) return;
+    api({ action: 'list' }).then(function (r) {
+      if (r.status === 'ok') { online = true; merge(r.tickets); updateCount(); setSync(); flush(); }
+    }).catch(function () { online = false; setSync(); });
+  }
+
+  function updateCount() {
+    var sel = $('show').value, arrived = 0, expected = 0;
+    for (var id in tickets) {
+      if (sel && tickets[id].show !== sel) continue;
+      expected++;
+      if (tickets[id].at) arrived++;
+    }
+    $('count').textContent = (sel || 'All sessions') + ': ' + arrived + ' of ' + expected + ' arrived';
+  }
+
+  /* ---------- scanning ---------- */
+
+  function camFail(err) {
+    $('reader').hidden = true;
+    $('photoWrap').hidden = false;
+    $('camMsg').textContent = 'Live camera is not available (' + String(err).slice(0, 80) + '). Allow camera access and reload, or use the button below.';
+  }
+
+  function startCam() {
+    try {
+      cam = new Html5Qrcode('reader', { experimentalFeatures: { useBarCodeDetectorIfSupported: true } });
+      cam.start({ facingMode: 'environment' },
+        { fps: 15, qrbox: function (w, h) { var s = Math.floor(Math.min(w, h) * 0.75); return { width: s, height: s }; } },
+        function (text) { onCode(text); }, function () {})
+        .catch(camFail);
+    } catch (err) { camFail(err); }
+  }
+
+  function onCode(text, force) {
+    var code = String(text).trim().toUpperCase();
+    var now = Date.now();
+    // A ticket must leave the camera's view for a few seconds before it can trigger again,
+    // so a guest who keeps holding up an admitted ticket does not flip the screen to "already used".
+    if (!force && code === last && now - lastT < 3500) { lastT = now; return; }
+    last = code; lastT = now;
+    var sel = $('show').value, t = tickets[code];
+
+    if (!t) {                         // not on this phone's list: may be a brand-new registration, so ask the sheet
+      show('', 'Checking...', code, '');
+      api({ action: 'checkin', code: code, show: sel }).then(function (r) {
+        online = true; setSync();
+        if (r.status === 'ok' || r.status === 'used' || r.status === 'wrongshow') {
+          tickets[code] = { name: r.name, show: r.show, num: r.num, at: r.status === 'wrongshow' ? '' : r.at };
+          updateCount();
+        }
+        render(r);
+      }).catch(function () {
+        online = false; setSync();
+        verdict('bad', 'NO CONNECTION', code, 'Not on this phone\'s list and the sheet cannot be reached');
+      });
+      return;
+    }
+    var who = t.name + ' (ticket ' + t.num + ')';
+    if (sel && t.show !== sel) { verdict('bad', 'WRONG SESSION', who, 'Ticket is for ' + t.show); enqueue(code, sel, false); return; }
+    if (t.at) { verdict('used', 'ALREADY USED', who, 'Checked in ' + t.at); enqueue(code, sel, false); return; }
+    t.at = 'just now';
+    verdict('ok', 'ADMIT 1', who, t.show);
+    updateCount();
+    enqueue(code, sel, true);
+  }
+
+  function render(r) {
+    var who = (r.name || '') + (r.num ? ' (ticket ' + r.num + ')' : '');
+    if (r.status === 'ok') verdict('ok', 'ADMIT 1', who, r.show);
+    else if (r.status === 'used') verdict('used', 'ALREADY USED', who, 'Checked in ' + r.at);
+    else if (r.status === 'wrongshow') verdict('bad', 'WRONG SESSION', who, 'Ticket is for ' + r.show);
+    else if (r.status === 'pin' || r.status === 'locked') verdict('bad', 'PIN REJECTED', 'Reload the page and enter the PIN again', '');
+    else if (r.status === 'notfound') verdict('bad', 'NOT FOUND', r.code || '', 'No ticket with this code');
+    else verdict('bad', 'ERROR', r.message || r.status, 'Try again');
+  }
+
+  /* ---------- background sync to the sheet ---------- */
+
+  function enqueue(code, sel, opt) {
+    queue.push({ code: code, show: sel, opt: opt, tries: 0 });
+    store('swq', JSON.stringify(queue));
+    setSync();
+    flush();
+  }
+
+  function flush() {
+    if (sending || !queue.length) return;
+    sending = true;
+    var item = queue[0];
+    api({ action: 'checkin', code: item.code, show: item.show }).then(function (r) {
+      online = true;
+      queue.shift();
+      store('swq', JSON.stringify(queue));
+      var t = tickets[item.code];
+      if (item.opt) {
+        if (r.status === 'ok') { if (t) t.at = r.at; }
+        else if (r.status === 'used' && item.tries === 0) {
+          // Another door admitted this ticket moments before this phone did.
+          if (t) t.at = r.at;
+          verdict('used', 'DUPLICATE ENTRY', (r.name || item.code) + ' (ticket ' + r.num + ')', 'Already admitted at another door, ' + r.at);
+        } else if (r.status === 'used') { if (t) t.at = r.at; }
+        else if (r.status === 'pin' || r.status === 'locked') { render(r); }
+        else { if (t) t.at = ''; verdict('bad', 'NOT RECORDED', item.code, (r.message || r.status) + '. Scan this ticket again.'); }
+        updateCount();
+      }
+      sending = false; setSync(); flush();
+    }).catch(function () {
+      online = false; item.tries++;
+      store('swq', JSON.stringify(queue));
+      sending = false; setSync();
+      setTimeout(flush, 3000);
+    });
+  }
+
+  function setSync() {
+    var n = queue.length, el = $('sync');
+    if (!online) { el.className = 'off'; el.textContent = 'offline' + (n ? ', ' + n + ' held' : ''); }
+    else if (n) { el.className = 'wait'; el.textContent = 'saving ' + n; }
+    else { el.className = ''; el.textContent = 'saved'; }
+  }
+  window.addEventListener('online', function () { online = true; setSync(); flush(); });
+  window.addEventListener('offline', function () { online = false; setSync(); });
+
+  /* ---------- result display, sound ---------- */
+
+  function show(cls, big, l1, l2) {
+    $('result').className = cls;
+    $('big').textContent = big;
+    $('line1').textContent = l1;
+    $('line2').textContent = l2;
+  }
+
+  function beep(freq, ms, when) {
+    if (!audio) return;
+    try {
+      var o = audio.createOscillator(), g = audio.createGain();
+      o.frequency.value = freq; o.connect(g); g.connect(audio.destination);
+      var t0 = audio.currentTime + (when || 0);
+      g.gain.setValueAtTime(0.25, t0); g.gain.exponentialRampToValueAtTime(0.001, t0 + ms / 1000);
+      o.start(t0); o.stop(t0 + ms / 1000);
+    } catch (e) {}
+  }
+
+  function verdict(cls, big, l1, l2) {
+    show(cls, big, l1, l2);
+    if (cls === 'ok') { beep(1050, 140); if (navigator.vibrate) navigator.vibrate(100); }
+    else { beep(260, 180); beep(260, 220, 0.25); if (navigator.vibrate) navigator.vibrate([200, 100, 200]); }
+    clearTimeout(resetTimer);
+    resetTimer = setTimeout(function () { show('', 'Ready', 'Point the camera at a QR ticket', ''); }, cls === 'ok' ? 4000 : 9000);
+  }
+
+  /* ---------- search by name, and photo fallback ---------- */
+
+  function manual() {
+    var v = $('manual').value.trim();
+    if (!v) return;
+    var box = $('matches'); box.textContent = '';
+    if (/^[A-Za-z]{2}-[A-Za-z0-9]{8}$/.test(v)) { $('manual').value = ''; onCode(v, true); return; }
+    var q = v.toLowerCase(), found = [];
+    for (var id in tickets) {
+      if (tickets[id].name.toLowerCase().indexOf(q) >= 0) found.push({ id: id, name: tickets[id].name, show: tickets[id].show, num: tickets[id].num, used: !!tickets[id].at });
+      if (found.length >= 12) break;
+    }
+    if (found.length) { list(found); return; }
+    show('', 'Searching...', v, '');
+    api({ action: 'lookup', q: v }).then(function (r) {
+      if (r.status !== 'list') { render(r); return; }
+      if (!r.matches.length) { show('bad', 'NO MATCH', v, 'Try another spelling, email or phone'); return; }
+      list(r.matches);
+    }).catch(function () { show('bad', 'NO CONNECTION', v, 'Search by name works offline; email and phone need the internet'); });
+  }
+
+  function list(found) {
+    show('', found.length + ' found', 'Tap the right guest to check in', '');
+    found.forEach(function (m) {
+      var b = document.createElement('button');
+      b.textContent = m.name + ', ticket ' + m.num + ', ' + m.show + (m.used ? ' - already in' : '');
+      if (m.used) b.className = 'done';
+      b.onclick = function () { $('matches').textContent = ''; $('manual').value = ''; onCode(m.id, true); };
+      $('matches').appendChild(b);
+    });
+  }
+
+  var fileScanner = null;
+  function shrink(file, max, cb) {
+    var img = new Image();
+    img.onload = function () {
+      var k = Math.min(1, max / Math.max(img.width, img.height));
+      var c = document.createElement('canvas');
+      c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(img.src);
+      c.toBlob(function (b) { cb(b ? new File([b], 'qr.jpg', { type: 'image/jpeg' }) : file); }, 'image/jpeg', 0.9);
+    };
+    img.onerror = function () { cb(file); };
+    img.src = URL.createObjectURL(file);
+  }
+  function readQr(file, sizes) {
+    if (!sizes.length) { show('bad', 'NO QR SEEN', 'Fill the frame with the QR code and hold steady', 'Tap Scan QR to try again'); return; }
+    shrink(file, sizes[0], function (small) {
+      if (!fileScanner) fileScanner = new Html5Qrcode('fileReader');
+      fileScanner.scanFile(small, false)
+        .then(function (text) { onCode(text, true); })
+        .catch(function () { readQr(file, sizes.slice(1)); });
+    });
+  }
+  function photoPicked(input) {
+    var f = input.files && input.files[0];
+    if (!f) return;
+    show('', 'Reading...', 'Looking for the QR code', '');
+    readQr(f, [1000, 1800, 2600]);
+    input.value = '';
+  }
+</script>
+</body>
+</html>
