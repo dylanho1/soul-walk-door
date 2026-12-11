@@ -20,8 +20,11 @@
   #sync { font-size: 12px; white-space: nowrap; color: #8fe3a8; min-width: 64px; text-align: right; }
   #sync.wait { color: #f5c16c; }
   #sync.off { color: #ff8a8a; }
-  #reader { width: 100%; border-radius: 12px; overflow: hidden; background: #000; min-height: 200px; margin: 10px 0; }
-  #reader video { display: block; }
+  #reader { position: relative; width: min(100%, 46vh); aspect-ratio: 1 / 1; margin: 10px auto; border-radius: 14px; overflow: hidden; background: #000; }
+  #cam { width: 100%; height: 100%; object-fit: cover; display: block; }
+  #aim { position: absolute; inset: 11%; border: 3px solid rgba(255,255,255,.8); border-radius: 18px; pointer-events: none; transition: border-color .1s; }
+  #reader.hit #aim { border-color: #4ade80; border-width: 6px; }
+  #legacyReader { width: 100%; border-radius: 12px; overflow: hidden; background: #000; margin: 10px 0; }
   #result { border-radius: 12px; padding: 16px; text-align: center; min-height: 128px; background: #1b1035; transition: background .08s; }
   #result.ok { background: #15803d; }
   #result.used { background: #b45309; }
@@ -55,7 +58,8 @@
       <select id="show" aria-label="Admitting for" onchange="sessionChanged()"></select>
       <span id="sync">connecting</span>
     </div>
-    <div id="reader"></div>
+    <div id="reader"><video id="cam" playsinline muted autoplay></video><div id="aim"></div></div>
+    <div id="legacyReader" hidden></div>
     <div id="camMsg"></div>
     <div id="photoWrap" hidden>
       <label class="btn" for="photo">Scan QR (take photo)</label>
@@ -79,7 +83,7 @@
   var REFRESH_MS = 20000;
 
   var pin = '', tickets = {}, queue = [], sending = false, online = true;
-  var last = '', lastT = 0, audio = null, resetTimer = null, cam = null;
+  var last = '', lastT = 0, audio = null, resetTimer = null;
   function $(id) { return document.getElementById(id); }
 
   function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
@@ -167,21 +171,94 @@
   }
 
   /* ---------- scanning ---------- */
+  // Live camera -> centre square of each frame -> QR decoder. Android Chrome has a built-in detector;
+  // iPhones get the ZXing C++ decoder compiled to WebAssembly, which reads small or blurry codes quickly.
+  var ZXING_JS = 'https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.9/dist/iife/reader/index.js';
+  var video = null, grab = null, grabCtx = null, decode = null, misses = 0, engine = '';
+
+  function stopCam() {
+    if (video && video.srcObject) { video.srcObject.getTracks().forEach(function (t) { t.stop(); }); video.srcObject = null; }
+  }
 
   function camFail(err) {
+    stopCam();
     $('reader').hidden = true;
     $('photoWrap').hidden = false;
     $('camMsg').textContent = 'Live camera is not available (' + String(err).slice(0, 80) + '). Allow camera access and reload, or use the button below.';
   }
 
+  function loadScript(src) {
+    return new Promise(function (ok, fail) {
+      var el = document.createElement('script');
+      el.src = src; el.onload = ok; el.onerror = function () { fail(new Error('decoder did not load')); };
+      document.head.appendChild(el);
+    });
+  }
+
+  function nativeDetector() {
+    if (!('BarcodeDetector' in window)) return Promise.resolve(null);
+    return BarcodeDetector.getSupportedFormats()
+      .then(function (f) { return f.indexOf('qr_code') >= 0 ? new BarcodeDetector({ formats: ['qr_code'] }) : null; })
+      .catch(function () { return null; });
+  }
+
+  function loadDecoder() {
+    return nativeDetector().then(function (d) {
+      if (d) {
+        engine = 'native';
+        decode = function (canvas) { return d.detect(canvas).then(function (r) { return r.length ? r[0].rawValue : ''; }); };
+        return;
+      }
+      return loadScript(ZXING_JS).then(function () {
+        engine = 'wasm';
+        var fast = { formats: ['QRCode'], maxNumberOfSymbols: 1, tryHarder: false };
+        var hard = { formats: ['QRCode'], maxNumberOfSymbols: 1, tryHarder: true };
+        decode = function (canvas) {
+          var img = grabCtx.getImageData(0, 0, canvas.width, canvas.height);
+          return ZXingWASM.readBarcodes(img, misses % 3 === 2 ? hard : fast).then(function (r) { return r.length ? r[0].text : ''; });
+        };
+        return ZXingWASM.prepareZXingModule({ fireImmediately: true });   // download and compile now, not on the first ticket
+      });
+    });
+  }
+
+  // Older scanner, used only if the fast decoder cannot be downloaded.
+  function legacyCam() {
+    stopCam();
+    engine = 'legacy';
+    $('reader').hidden = true;
+    $('legacyReader').hidden = false;
+    var cam = new Html5Qrcode('legacyReader');
+    return cam.start({ facingMode: 'environment' },
+      { fps: 15, qrbox: function (w, h) { var s = Math.floor(Math.min(w, h) * 0.75); return { width: s, height: s }; } },
+      function (text) { onCode(text); }, function () {});
+  }
+
   function startCam() {
-    try {
-      cam = new Html5Qrcode('reader', { experimentalFeatures: { useBarCodeDetectorIfSupported: true } });
-      cam.start({ facingMode: 'environment' },
-        { fps: 15, qrbox: function (w, h) { var s = Math.floor(Math.min(w, h) * 0.75); return { width: s, height: s }; } },
-        function (text) { onCode(text); }, function () {})
-        .catch(camFail);
-    } catch (err) { camFail(err); }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { camFail('this browser has no camera access'); return; }
+    grab = document.createElement('canvas');
+    grabCtx = grab.getContext('2d', { willReadFrequently: true });
+    navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } })
+      .then(function (stream) {
+        video = $('cam');
+        video.srcObject = stream;
+        try { stream.getVideoTracks()[0].applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(function () {}); } catch (e) {}
+        return video.play();
+      })
+      .then(function () { return loadDecoder().then(tick, legacyCam); })
+      .catch(camFail);
+  }
+
+  function tick() {
+    if (!video || !video.srcObject) return;
+    var w = video.videoWidth, h = video.videoHeight;
+    if (!w || document.hidden) { setTimeout(tick, 150); return; }
+    var side = Math.min(w, h), out = Math.min(side, 900);
+    if (grab.width !== out) { grab.width = out; grab.height = out; }
+    grabCtx.drawImage(video, (w - side) / 2, (h - side) / 2, side, side, 0, 0, out, out);
+    decode(grab).then(function (text) {
+      if (text) { misses = 0; onCode(text); } else misses++;
+    }).catch(function () { misses++; }).then(function () { setTimeout(tick, 10); });
   }
 
   function onCode(text, force) {
@@ -296,7 +373,7 @@
 
   function verdict(cls, big, l1, l2) {
     show(cls, big, l1, l2);
-    if (cls === 'ok') { beep(1050, 140); if (navigator.vibrate) navigator.vibrate(100); }
+    if (cls === 'ok') { beep(1050, 140); if (navigator.vibrate) navigator.vibrate(100); $('reader').className = 'hit'; setTimeout(function () { $('reader').className = ''; }, 600); }
     else { beep(260, 180); beep(260, 220, 0.25); if (navigator.vibrate) navigator.vibrate([200, 100, 200]); }
     clearTimeout(resetTimer);
     resetTimer = setTimeout(function () { show('', 'Ready', 'Point the camera at a QR ticket', ''); }, cls === 'ok' ? 4000 : 9000);
